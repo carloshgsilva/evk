@@ -24,10 +24,6 @@ namespace {
 constexpr uint32_t COMMAND_COUNT = 4;
 constexpr uint32_t SAMPLE_COUNT = 1024;
 constexpr uint32_t TIMESTAMP_COUNT = 128;
-// A command's staging buffer, made when it first stages, is this big (more than a frame of play stages) and doubles
-// whenever a command needs more.
-constexpr uint64_t STAGING_START_BYTES = 16 << 20;
-
 void Require(bool condition, const char* format, ...) {
     if (condition) return;
     va_list args;
@@ -352,13 +348,14 @@ void Push(Command& cmd) {
     }
     if (cmd.compute) [cmd.compute setBytes:cmd.push.data() length:cmd.push.size() atIndex:metal::PUSH_BUFFER];
 }
-// Where `size` bytes go in the command's staging buffer. One too small for them is swapped for one twice as big (or as
-// big as they need): what was staged in the old one stays alive until the command has run.
+// Where `size` bytes go in the command's staging buffer, made for the first bytes a command stages. One too small for
+// them is swapped for one twice as big (or as big as they need): what was staged in the old one stays alive until the
+// command has run.
 uint64_t StageBytes(Command& cmd, uint64_t size) {
     uint64_t offset = (cmd.stagingOffset + 255) & ~uint64_t(255);
     const uint64_t capacity = cmd.staging ? GetDesc(cmd.staging).size : 0;
     if (offset + size > capacity) {
-        cmd.staging = CreateBuffer({.name = "Metal command staging", .size = std::max({capacity * 2, size, STAGING_START_BYTES}),
+        cmd.staging = CreateBuffer({.name = "Metal command staging", .size = std::max(capacity * 2, size),
                                     .usage = BufferUsage::TransferSrc, .memoryType = MemoryType::CPU_TO_GPU});
         offset = 0; cmd.scratchBytes = 0;
     }
