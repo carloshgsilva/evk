@@ -24,7 +24,9 @@ namespace {
 constexpr uint32_t COMMAND_COUNT = 4;
 constexpr uint32_t SAMPLE_COUNT = 1024;
 constexpr uint32_t TIMESTAMP_COUNT = 128;
-constexpr uint64_t STAGING_BYTES = 64'000'000;
+// A command's staging buffer, made when it first stages, is this big (more than a frame of play stages) and doubles
+// whenever a command needs more.
+constexpr uint64_t STAGING_START_BYTES = 16 << 20;
 
 void Require(bool condition, const char* format, ...) {
     if (condition) return;
@@ -350,21 +352,29 @@ void Push(Command& cmd) {
     }
     if (cmd.compute) [cmd.compute setBytes:cmd.push.data() length:cmd.push.size() atIndex:metal::PUSH_BUFFER];
 }
-uint64_t StageUpload(Command& cmd, const void* bytes, uint64_t size) {
+// Where `size` bytes go in the command's staging buffer. One too small for them is swapped for one twice as big (or as
+// big as they need): what was staged in the old one stays alive until the command has run.
+uint64_t StageBytes(Command& cmd, uint64_t size) {
     uint64_t offset = (cmd.stagingOffset + 255) & ~uint64_t(255);
-    Require(offset <= STAGING_BYTES && size <= STAGING_BYTES - offset, "Staging buffer capacity exceeded");
-    std::memcpy(static_cast<uint8_t*>(cmd.staging.GetPtr()) + offset, bytes, size);
+    const uint64_t capacity = cmd.staging ? GetDesc(cmd.staging).size : 0;
+    if (offset + size > capacity) {
+        cmd.staging = CreateBuffer({.name = "Metal command staging", .size = std::max({capacity * 2, size, STAGING_START_BYTES}),
+                                    .usage = BufferUsage::TransferSrc, .memoryType = MemoryType::CPU_TO_GPU});
+        offset = 0; cmd.scratchBytes = 0;
+    }
     cmd.stagingOffset = offset + size;
+    return offset;
+}
+uint64_t StageUpload(Command& cmd, const void* bytes, uint64_t size) {
+    const uint64_t offset = StageBytes(cmd, size);
+    std::memcpy(static_cast<uint8_t*>(cmd.staging.GetPtr()) + offset, bytes, size);
     return offset;
 }
 
 uint64_t Scratch(Command& cmd, uint64_t size) {
     if (size <= cmd.scratchBytes) return cmd.scratchOffset;
-    uint64_t offset = (cmd.stagingOffset + 255) & ~uint64_t(255);
-    Require(offset <= STAGING_BYTES && size <= STAGING_BYTES - offset, "Acceleration structure scratch exceeds the command staging budget");
-    cmd.scratchOffset = offset; cmd.scratchBytes = size;
-    cmd.stagingOffset = offset + size;
-    return offset;
+    cmd.scratchOffset = StageBytes(cmd, size); cmd.scratchBytes = size;
+    return cmd.scratchOffset;
 }
 
 void BuildAcceleration(Command& cmd, id<MTLAccelerationStructure> acceleration, MTLAccelerationStructureDescriptor* desc, uint64_t scratchBytes, bool update) {
@@ -774,7 +784,6 @@ bool InitializeEVK(const EvkDesc& desc) {
             cmd.computePass = [MTLComputePassDescriptor new];
             cmd.blitPass = [MTLBlitPassDescriptor new];
             cmd.accelerationPass = [MTLAccelerationStructurePassDescriptor new];
-            cmd.staging = CreateBuffer({.name = "Metal command staging", .size = STAGING_BYTES, .usage = BufferUsage::TransferSrc, .memoryType = MemoryType::CPU_TO_GPU});
             if (state.features.timestamps) {
                 MTLCounterSampleBufferDescriptor* counters = [MTLCounterSampleBufferDescriptor new];
                 counters.counterSet = counterSet; counters.sampleCount = SAMPLE_COUNT; counters.storageMode = MTLStorageModeShared;
@@ -922,10 +931,9 @@ void Cmd::fill(Buffer dst, uint32_t value, uint64_t size, uint64_t offset) {
     if ((value & 255) * 0x01010101u == value) {
         Blit(cmd); [cmd.blit fillBuffer:B(dst).buffer range:NSMakeRange(offset, size) value:uint8_t(value)]; return;
     }
-    uint64_t stage = (cmd.stagingOffset + 255) & ~uint64_t(255);
-    Require(stage <= STAGING_BYTES && size <= STAGING_BYTES - stage, "Staging buffer fill capacity exceeded");
+    const uint64_t stage = StageBytes(cmd, size);
     std::fill_n(reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(cmd.staging.GetPtr()) + stage), size / 4, value);
-    cmd.stagingOffset = stage + size; copy(cmd.staging, dst, size, stage, offset);
+    copy(cmd.staging, dst, size, stage, offset);
 }
 
 void Cmd::copy(Buffer& src, Image& dst, uint32_t mip, uint32_t layer) {
@@ -1357,9 +1365,8 @@ void Cmd::buildTLAS(const TLAS& reference, const std::vector<BLASInstance>& inst
         auto& cmd = C(*this);
         Require(instances.size() <= tlas.references.size(), "TLAS instance capacity exceeded");
         Require(!update || (tlas.allowUpdate && tlas.built && instances.size() == tlas.instanceCount), "Invalid TLAS refit");
-        uint64_t offset = (cmd.stagingOffset + 255) & ~uint64_t(255);
-        uint64_t bytes = instances.size() * sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
-        Require(offset <= STAGING_BYTES && bytes <= STAGING_BYTES - offset, "TLAS upload exceeds the command staging budget");
+        const uint64_t bytes = instances.size() * sizeof(MTLIndirectAccelerationStructureInstanceDescriptor);
+        const uint64_t offset = StageBytes(cmd, bytes);
         auto* data = reinterpret_cast<MTLIndirectAccelerationStructureInstanceDescriptor*>(static_cast<uint8_t*>(cmd.staging.GetPtr()) + offset);
         for (uint32_t index = 0; index < instances.size(); ++index) {
             const auto& instance = instances[index];
@@ -1377,7 +1384,6 @@ void Cmd::buildTLAS(const TLAS& reference, const std::vector<BLASInstance>& inst
             tlas.references[index] = instance.blas;
         }
         for (uint32_t index = uint32_t(instances.size()); index < tlas.instanceCount; ++index) tlas.references[index].release();
-        cmd.stagingOffset = offset + bytes;
         if (bytes) copy(cmd.staging, tlas.instances, bytes, offset);
         uint32_t count = uint32_t(instances.size());
         copy(&count, tlas.count, sizeof(count));
