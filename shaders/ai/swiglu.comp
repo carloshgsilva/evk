@@ -17,7 +17,14 @@ void main() {
         outputBuffer.x[i] = float16_t(gate * sigmoid * value);
     } else {
         float grad = float(outputBuffer.x[i]);
-        gradInput.x[j] += float16_t(grad * value * sigmoid * (1.0 + gate * (1.0 - sigmoid)));
-        gradInput.x[j + width] += float16_t(grad * gate * sigmoid);
+        float g0 = grad * value * sigmoid * (1.0 + gate * (1.0 - sigmoid));
+        float g1 = grad * gate * sigmoid;
+        if (backward == 2u) {
+            gradInput.x[j] = float16_t(g0);
+            gradInput.x[j + width] = float16_t(g1);
+        } else {
+            gradInput.x[j] += float16_t(g0);
+            gradInput.x[j + width] += float16_t(g1);
+        }
     }
 }

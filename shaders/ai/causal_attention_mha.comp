@@ -1,0 +1,129 @@
+#include "../common/evk.glsl"
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_buffer_reference : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+
+CONSTANT(0) uint N = 32u;
+CONSTANT(1) uint DH = 32u;
+CONSTANT(2) uint H = 4u;
+CONSTANT(3) bool backward = false;
+
+layout(buffer_reference) buffer BufferFp16 { float16_t x[]; };
+PUSH(
+    BufferFp16 qkv;
+    BufferFp16 gradOut;
+    BufferFp16 probabilities;
+    BufferFp16 outputBuffer;
+    float scale;
+)
+
+shared float16_t tile[16u * (N + 8u)];
+shared float16_t queryTile[16u * (DH + 8u)];
+
+// Multi-head packed QKV causal attention (4 warps/WG for high SM occupancy on short N).
+// qkv: (B, N, 3*D), out/gradOut: (B, N, D), probabilities/gradScores: (B*H, N, N), where D = H*DH.
+// Forward:  out = softmax(causal(Q K^T) * scale) V, saving FP16 probabilities.
+// Backward: dP = dO V^T; dS = P * (dP - row_sum(P * dP)) * scale -> outputBuffer (gradScores).
+
+COMPUTE(128, 1, 1)
+void main() {
+    uint bh = gl_WorkGroupID.z;
+    uint batch = bh / H;
+    uint head = bh % H;
+    uint D = H * DH;
+    uint qkvStride = 3u * D;
+    uint row = gl_WorkGroupID.y * 16u;
+    uint warp = gl_SubgroupID;
+    uint lane = gl_SubgroupInvocationID;
+
+    uint qBase = batch * N * qkvStride + head * DH;
+    uint kBase = qBase + D;
+    uint vBase = qBase + 2u * D;
+    uint oBase = batch * N * D + head * DH;
+    uint scoreBase = bh * N * N;
+
+    for (uint index = gl_LocalInvocationID.x; index < 16u * DH; index += 128u) {
+        uint r = index / DH;
+        uint c = index % DH;
+        queryTile[r * (DH + 8u) + c] = backward
+            ? gradOut.x[oBase + (row + r) * D + c]
+            : qkv.x[qBase + (row + r) * qkvStride + c];
+    }
+    barrier();
+
+    uint kvBase = backward ? vBase : kBase;
+    for (uint col = warp * 16u; col < N; col += 64u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> score =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        if (col <= row) {
+            for (uint feature = 0u; feature < DH; feature += 16u) {
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> lhs;
+                coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> rhs;
+                coopMatLoad(lhs, queryTile, feature, DH + 8u, gl_CooperativeMatrixLayoutRowMajor);
+                coopMatLoad(rhs, qkv.x, kvBase + col * qkvStride + feature, qkvStride,
+                            gl_CooperativeMatrixLayoutColumnMajor);
+                score = coopMatMulAdd(lhs, rhs, score);
+            }
+        }
+        coopMatStore(score, tile, col, N + 8u, gl_CooperativeMatrixLayoutRowMajor);
+    }
+    barrier();
+
+    for (uint r = warp; r < 16u; r += 4u) {
+        float maximum = -3.402823466e+38;
+        if (!backward) {
+            for (uint col = lane; col < N; col += 32u) {
+                float raw = float(tile[r * (N + 8u) + col]);
+                if (col <= row + r && !(raw <= -65504.0))
+                    maximum = max(maximum, raw * scale);
+            }
+            maximum = subgroupMax(maximum);
+        }
+        float sum = 0.0;
+        for (uint col = lane; col < N; col += 32u) {
+            float value = float(tile[r * (N + 8u) + col]);
+            if (col <= row + r && (backward || !(value <= -65504.0))) {
+                sum += backward ? value * float(probabilities.x[scoreBase + (row + r) * N + col])
+                                : exp(value * scale - maximum);
+            }
+        }
+        sum = subgroupAdd(sum);
+        float invSum = 1.0 / max(sum, 1.0e-20);
+        for (uint col = lane; col < N; col += 32u) {
+            uint index = scoreBase + (row + r) * N + col;
+            float value = 0.0;
+            float raw = float(tile[r * (N + 8u) + col]);
+            if (col <= row + r && (backward || !(raw <= -65504.0))) {
+                value = backward ? float(probabilities.x[index]) * (raw - sum) * scale
+                                 : exp(raw * scale - maximum) * invSum;
+            }
+            if (backward)
+                outputBuffer.x[index] = float16_t(value);
+            else {
+                tile[r * (N + 8u) + col] = float16_t(value);
+                probabilities.x[index] = float16_t(value);
+            }
+        }
+    }
+    if (backward)
+        return;
+    barrier();
+
+    for (uint feature = warp * 16u; feature < DH; feature += 64u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> result =
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+        for (uint col = 0u; col <= row; col += 16u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> p;
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> value;
+            coopMatLoad(p, tile, col, N + 8u, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(value, qkv.x, vBase + col * qkvStride + feature, qkvStride,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            result = coopMatMulAdd(p, value, result);
+        }
+        coopMatStore(result, outputBuffer.x, oBase + row * D + feature, D,
+                     gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

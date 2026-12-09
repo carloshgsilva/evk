@@ -160,7 +160,7 @@ namespace evk::ai {
             },
         });
         matmul_configs[key] = pipeline;
-        return pipeline;
+        return matmul_configs[key];
     }
 
     struct FlashConfig{
@@ -179,8 +179,56 @@ namespace evk::ai {
     static std::unordered_map<uint64_t, evk::Pipeline> cached_attention_configs;
     static std::unordered_map<uint64_t, evk::Pipeline> tiled_attention_configs;
 
+    static evk::Pipeline& get_matmul_32x64_pipeline(const MatMulConfig& config) {
+        uint64_t key = hash_combine(uint64_t(config), 0x3264u);
+        auto it = matmul_configs.find(key);
+        if (it != matmul_configs.end()) return it->second;
+        evk::Pipeline pipeline = evk::CreatePipeline({
+            .name = "matmul_32x64",
+            .CS = detail::load_embedded_shader("matmul_32x64"),
+            .constants = evk::Constant{
+                uint32_t(config.m),
+                uint32_t(config.k),
+                uint32_t(config.n),
+                uint32_t(config.acc_c),
+                uint32_t(config.transpose_a),
+                uint32_t(config.transpose_b),
+                uint32_t(config.stride_a),
+                uint32_t(config.stride_b),
+                uint32_t(config.stride_c),
+                uint32_t(config.fuse_residual),
+            },
+        });
+        matmul_configs[key] = pipeline;
+        return matmul_configs[key];
+    }
+
+    static evk::Pipeline& get_matmul_32x32_pipeline(const MatMulConfig& config) {
+        uint64_t key = hash_combine(uint64_t(config), 0x3232u);
+        auto it = matmul_configs.find(key);
+        if (it != matmul_configs.end()) return it->second;
+        evk::Pipeline pipeline = evk::CreatePipeline({
+            .name = "matmul_32x32",
+            .CS = detail::load_embedded_shader("matmul_32x32"),
+            .constants = evk::Constant{
+                uint32_t(config.m),
+                uint32_t(config.k),
+                uint32_t(config.n),
+                uint32_t(config.acc_c),
+                uint32_t(config.transpose_a),
+                uint32_t(config.transpose_b),
+                uint32_t(config.stride_a),
+                uint32_t(config.stride_b),
+                uint32_t(config.stride_c),
+                uint32_t(config.fuse_residual),
+            },
+        });
+        matmul_configs[key] = pipeline;
+        return matmul_configs[key];
+    }
+
     static uint32_t causal_attention_tile_width(uint32_t d) {
-        return d % 64u == 0u ? 64u : 16u;
+        return d % 64u == 0u ? 64u : (d % 32u == 0u ? 32u : 16u);
     }
 
     static evk::Pipeline& causal_attention_pipeline(uint32_t n, uint32_t d, uint32_t stage,
@@ -193,6 +241,20 @@ namespace evk::ai {
                 .name = name,
                 .CS = detail::load_embedded_shader(name),
                 .constants = evk::Constant{n, d, variant, window},
+            });
+        }
+        return pipeline;
+    }
+
+    static evk::Pipeline& causal_attention_mha_pipeline(uint32_t n, uint32_t dh, uint32_t heads, uint32_t stage) {
+        auto& pipeline = causal_attention_configs[hash_combine(n, dh, heads, 100u + stage)];
+        if (!pipeline) {
+            const char* name = stage == 2u ? "causal_attention_mha_bwd" : "causal_attention_mha";
+            uint32_t variant = stage == 2u ? causal_attention_tile_width(dh) : uint32_t(stage == 1u);
+            pipeline = evk::CreatePipeline({
+                .name = name,
+                .CS = detail::load_embedded_shader(name),
+                .constants = evk::Constant{n, dh, heads, variant},
             });
         }
         return pipeline;
@@ -402,6 +464,46 @@ namespace evk::ai {
             (gelu_output ? gelu_output->buffer : c.buffer).GetReference(),
         });
 
+        if (!gelu_output && (M % 32u) == 0u && (N % 64u) == 0u) {
+            cmd.bind(get_matmul_32x64_pipeline(MatMulConfig{
+                .m = uint16_t(M),
+                .k = uint16_t(K),
+                .n = uint16_t(N),
+                .tile_m = 32u,
+                .tile_n = 64u,
+                .acc_c = acc_c,
+                .transpose_a = transpose_a,
+                .transpose_b = transpose_b,
+                .fuse_residual = residual ? uint8_t(1u) : uint8_t(0u),
+                .fuse_gelu = 0u,
+                .stride_a = strideA,
+                .stride_b = strideB,
+                .stride_c = strideC,
+            }));
+            cmd.dispatch(N / 64u, M / 32u, batch);
+            if (barrier) cmd.computeBarrier();
+            return;
+        }
+        if (!gelu_output && (M % 32u) == 0u && (N % 32u) == 0u) {
+            cmd.bind(get_matmul_32x32_pipeline(MatMulConfig{
+                .m = uint16_t(M),
+                .k = uint16_t(K),
+                .n = uint16_t(N),
+                .tile_m = 32u,
+                .tile_n = 32u,
+                .acc_c = acc_c,
+                .transpose_a = transpose_a,
+                .transpose_b = transpose_b,
+                .fuse_residual = residual ? uint8_t(1u) : uint8_t(0u),
+                .fuse_gelu = 0u,
+                .stride_a = strideA,
+                .stride_b = strideB,
+                .stride_c = strideC,
+            }));
+            cmd.dispatch(N / 32u, M / 32u, batch);
+            if (barrier) cmd.computeBarrier();
+            return;
+        }
         uint32_t tilesCols = N / TILE_N; // columns
         uint32_t tilesRows = M / TILE_M; // rows
         cmd.bind(get_matmul_pipeline(MatMulConfig{
@@ -497,6 +599,54 @@ namespace evk::ai {
             grad_q.buffer.GetReference(), grad_k.buffer.GetReference(), grad_v.buffer.GetReference(),
         });
         cmd.dispatch(d / causal_attention_tile_width(d), n / 16u, b * 3u);
+        cmd.computeBarrier();
+    }
+
+    void causal_attention_mha(Tensor& qkv, Tensor& probabilities, Tensor& output,
+                              uint32_t heads, float scale) {
+        assert(qkv.shape.rank() == 3u && output.shape.rank() == 3u);
+        uint32_t b = output.shape[0], n = output.shape[1], d = output.shape[2];
+        assert(qkv.shape == Shape({b, n, 3u * d}));
+        assert(heads > 0u && (d % heads) == 0u);
+        uint32_t dh = d / heads;
+        assert(supports_fused_causal_attention(n, dh));
+        assert(probabilities.shape == Shape({b * heads, n, n}));
+        auto& cmd = GetCmd();
+        cmd.bind(causal_attention_mha_pipeline(n, dh, heads, 0u));
+        cmd.push(evk::Constant{
+            qkv.buffer.GetReference(), output.buffer.GetReference(),
+            probabilities.buffer.GetReference(), output.buffer.GetReference(), scale,
+        });
+        cmd.dispatch(1u, n / 16u, b * heads);
+        cmd.computeBarrier();
+    }
+
+    void causal_attention_mha_backward(Tensor& qkv, Tensor& probabilities, Tensor& grad_output,
+                                       Tensor& grad_qkv, Tensor& grad_scores,
+                                       uint32_t heads, float scale) {
+        assert(qkv.shape.rank() == 3u && grad_output.shape.rank() == 3u && grad_qkv.shape == qkv.shape);
+        uint32_t b = grad_output.shape[0], n = grad_output.shape[1], d = grad_output.shape[2];
+        assert(qkv.shape == Shape({b, n, 3u * d}));
+        assert(heads > 0u && (d % heads) == 0u);
+        uint32_t dh = d / heads;
+        assert(supports_fused_causal_attention(n, dh));
+        assert(probabilities.shape == Shape({b * heads, n, n}) && grad_scores.shape == probabilities.shape);
+        auto& cmd = GetCmd();
+        cmd.bind(causal_attention_mha_pipeline(n, dh, heads, 1u));
+        cmd.push(evk::Constant{
+            qkv.buffer.GetReference(), grad_output.buffer.GetReference(),
+            probabilities.buffer.GetReference(), grad_scores.buffer.GetReference(), scale,
+        });
+        cmd.dispatch(1u, n / 16u, b * heads);
+        cmd.computeBarrier();
+        uint32_t total_z = b * heads * 3u;
+        cmd.bind(causal_attention_mha_pipeline(n, dh, heads, 2u));
+        cmd.push(evk::Constant{
+            qkv.buffer.GetReference(), probabilities.buffer.GetReference(),
+            grad_output.buffer.GetReference(), grad_scores.buffer.GetReference(),
+            grad_qkv.buffer.GetReference(), total_z,
+        });
+        cmd.dispatch(dh / causal_attention_tile_width(dh), n / 16u, (total_z + 3u) / 4u);
         cmd.computeBarrier();
     }
 
@@ -629,12 +779,12 @@ namespace evk::ai {
         cmd.computeBarrier();
     }
 
-    void swiglu_backward(Tensor& input, Tensor& grad_output, Tensor& grad_input) {
+    void swiglu_backward(Tensor& input, Tensor& grad_output, Tensor& grad_input, bool overwrite) {
         assert(input.shape == grad_input.shape && input.shape.count() == 2u * grad_output.shape.count());
         auto& cmd = GetCmd();
         cmd.bind(pipelines->swiglu);
         cmd.push(evk::Constant{input.buffer.GetReference(), grad_output.buffer.GetReference(),
-            grad_input.buffer.GetReference(), grad_output.shape[-1], grad_output.shape.count(), 1u});
+            grad_input.buffer.GetReference(), grad_output.shape[-1], grad_output.shape.count(), overwrite ? 2u : 1u});
         cmd.dispatch((grad_output.shape.count() + 255u) / 256u, 1u, 1u);
         cmd.computeBarrier();
     }

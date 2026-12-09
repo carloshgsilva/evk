@@ -537,6 +537,14 @@ namespace evk::ai {
                                    Tensor& grad_output, Tensor& grad_q, Tensor& grad_k,
                                    Tensor& grad_v, Tensor& grad_scores, float scale, uint32_t window = 0);
 
+    // Multi-head packed QKV causal attention: qkv/grad_qkv (B,N,3*D), output/grad_output (B,N,D),
+    // probabilities/grad_scores (B*H,N,N) where D = H*Dh. All H heads run in one dispatch.
+    void causal_attention_mha(Tensor& qkv, Tensor& probabilities, Tensor& output,
+                              uint32_t heads, float scale);
+    void causal_attention_mha_backward(Tensor& qkv, Tensor& probabilities, Tensor& grad_output,
+                                       Tensor& grad_qkv, Tensor& grad_scores,
+                                       uint32_t heads, float scale);
+
     // Measured short-sequence partitioning; shared by allocation and dispatch.
     inline uint32_t tiled_attention_splits(uint32_t batch, uint32_t length, uint32_t width) {
         return batch == 1u && width == 256u &&
@@ -559,7 +567,7 @@ namespace evk::ai {
 
     // Packed last dimension [gate,value], out = silu(gate) * value.
     void swiglu(Tensor& input, Tensor& output);
-    void swiglu_backward(Tensor& input, Tensor& grad_output, Tensor& grad_input);
+    void swiglu_backward(Tensor& input, Tensor& grad_output, Tensor& grad_input, bool overwrite = false);
 
     // Causal depthwise convolution: input/output (B,N,D), weights (K,D), lag zero first.
     void causal_depthwise_conv(Tensor& input, Tensor& weight, Tensor& output);
@@ -1079,6 +1087,7 @@ struct Graph {
         Shape hidden_shape({packed.shape[0], packed.shape[1], weight.shape[0]});
         Tensor& hidden = workspace(hidden_shape);
         Tensor& out = tensor(residual.shape);
+        out.name = "swiglu_ffn";
         get_scratch(hidden_shape);
         out.forward_fn = [&packed, &weight, &residual, &hidden, &out]() {
             evk::ai::swiglu(packed, hidden);
@@ -1106,6 +1115,7 @@ struct Graph {
         Tensor& packed = workspace(packed_shape);
         Tensor& hidden = workspace(hidden_shape);
         Tensor& out = tensor(residual.shape);
+        out.name = "swiglu_ffn";
         // A positive epsilon enables input RMSNorm; zero preserves the unnormalized API.
         Tensor& projected_input = rms_epsilon > 0.0f ? workspace(input.shape) : input;
         get_scratch(hidden_shape);
@@ -1120,16 +1130,16 @@ struct Graph {
         out.backward_fn = [this, &input, &projected_input, &weight_in, &weight_out, &residual, &packed, &hidden, &out, tile_n, rms_epsilon]() {
             Tensor& grad_hidden = get_scratch(hidden.shape);
             Tensor& grad_packed = get_scratch(packed.shape, 1);
-            evk::ai::zero(grad_packed, false);
             evk::ai::add(residual.grad(), out.grad(), residual.grad(), false);
             evk::ai::matmul(out.grad(), weight_out, grad_hidden, false, true, false, 16, 16, nullptr, nullptr, false);
             evk::ai::matmul_weight_backward(hidden, out.grad(), weight_out.grad(), false);
             evk::ai::GetCmd().computeBarrier();
-            evk::ai::swiglu_backward(packed, grad_hidden, grad_packed);
+            evk::ai::swiglu_backward(packed, grad_hidden, grad_packed, true);
             // dHidden is dead, so its slot can now hold the normalization gradient.
             Tensor& grad_input = rms_epsilon > 0.0f ? get_scratch(input.shape) : input.grad();
-            evk::ai::matmul(grad_packed, weight_in, grad_input, false, true, rms_epsilon <= 0.0f, 16, tile_n);
-            evk::ai::matmul_weight_backward(projected_input, grad_packed, weight_in.grad(), rms_epsilon <= 0.0f);
+            evk::ai::matmul(grad_packed, weight_in, grad_input, false, true, rms_epsilon <= 0.0f, 16, tile_n, nullptr, nullptr, false);
+            evk::ai::matmul_weight_backward(projected_input, grad_packed, weight_in.grad(), false);
+            evk::ai::GetCmd().computeBarrier();
             if (rms_epsilon > 0.0f) evk::ai::rms_norm_backward(input, grad_input, input.grad(), rms_epsilon);
         };
         return out;
