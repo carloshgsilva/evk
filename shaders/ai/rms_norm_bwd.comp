@@ -24,50 +24,67 @@ PUSH(
 //                   = (g_i - y_i * dot(g, y) / D) / rms
 // where g = dL/dy and y = x/rms
 //
-// One workgroup per row, single subgroup (size 32)
-COMPUTE(32, 1, 1)
+// 4 rows per workgroup (4 subgroups of 32) for full SM occupancy.
+COMPUTE(128, 1, 1)
 void main() {
-    uint row = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
     if (row >= outerCount) return;
 
-    uint lid = gl_LocalInvocationID.x; // 0..31
+    uint lid = gl_SubgroupInvocationID; // 0..31
     uint rowStart = row * D;
+
+    if (D <= 128u) {
+        float xv[4], gv[4];
+        float localSumSq = 0.0;
+        float localDotGX = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint j = lid + k * 32u;
+            if (j < D) {
+                float x = clamp(float(inputBuffer.x[rowStart + j]), -65504.0, 65504.0);
+                float g = float(gradOutBuffer.x[rowStart + j]);
+                xv[k] = x;
+                gv[k] = g;
+                localSumSq += x * x;
+                localDotGX += g * x;
+            }
+        }
+        float invRms = inversesqrt(subgroupAdd(localSumSq) / float(D) + eps);
+        float scale = (subgroupAdd(localDotGX) * invRms) / float(D);
+        float coeff = invRms * invRms * scale;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint j = lid + k * 32u;
+            if (j < D) {
+                float existing = float(gradInBuffer.x[rowStart + j]);
+                gradInBuffer.x[rowStart + j] = float16_t(existing + gv[k] * invRms - xv[k] * coeff);
+            }
+        }
+        return;
+    }
 
     // 1) Compute sum of squares for input (to get rms)
     float localSumSq = 0.0;
-    for (uint j = lid; j < D; j += 32) {
-        float v = float(inputBuffer.x[rowStart + j]);
-        v = clamp(v, -65504.0, 65504.0);
+    for (uint j = lid; j < D; j += 32u) {
+        float v = clamp(float(inputBuffer.x[rowStart + j]), -65504.0, 65504.0);
         localSumSq += v * v;
     }
     float sumSq = subgroupAdd(localSumSq);
-    float meanSq = sumSq / float(D);
-    float rms = sqrt(meanSq + eps);
-    float invRms = 1.0 / rms;
+    float invRms = inversesqrt(sumSq / float(D) + eps);
 
     // 2) Compute dot product: sum(grad_out * x / rms) = sum(g * y)
-    //    which is sum(grad_out * normalized_output)
     float localDot = 0.0;
-    for (uint j = lid; j < D; j += 32) {
-        float x = float(inputBuffer.x[rowStart + j]);
-        x = clamp(x, -65504.0, 65504.0);
+    for (uint j = lid; j < D; j += 32u) {
+        float x = clamp(float(inputBuffer.x[rowStart + j]), -65504.0, 65504.0);
         float g = float(gradOutBuffer.x[rowStart + j]);
-        float y = x * invRms; // normalized value
-        localDot += g * y;
+        localDot += g * (x * invRms);
     }
     float dotGY = subgroupAdd(localDot);
 
-    // 3) Compute gradient: dL/dx_i = (g_i - y_i * dot(g,y) / D) / rms
-    //                              = (g_i / rms) - (x_i / rms^2) * (dot(g,y) / D)
+    // 3) Compute gradient: dL/dx_i = g_i * invRms - x_i * invRms^2 * (dot(g,y) / D)
     float scale = dotGY / float(D);
-    for (uint j = lid; j < D; j += 32) {
-        float x = float(inputBuffer.x[rowStart + j]);
-        x = clamp(x, -65504.0, 65504.0);
+    for (uint j = lid; j < D; j += 32u) {
+        float x = clamp(float(inputBuffer.x[rowStart + j]), -65504.0, 65504.0);
         float g = float(gradOutBuffer.x[rowStart + j]);
         float existing = float(gradInBuffer.x[rowStart + j]);
-        
-        // dL/dx = (g - y * scale) / rms = (g - x * invRms * scale) / rms
-        //       = g * invRms - x * invRms^2 * scale
         float dx = g * invRms - x * invRms * invRms * scale;
         gradInBuffer.x[rowStart + j] = float16_t(existing + dx);
     }

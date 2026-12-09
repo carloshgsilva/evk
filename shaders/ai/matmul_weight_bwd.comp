@@ -18,14 +18,19 @@ PUSH(
     uint outputDim;
 )
 
-COMPUTE(32, 1, 1)
+#extension GL_KHR_shader_subgroup_basic : enable
+
+shared float smem[32u * 256u];
+
+COMPUTE(1024, 1, 1)
 void main() {
     uint inputStart = gl_WorkGroupID.y * 16u;
     uint outputStart = gl_WorkGroupID.x * 16u;
+    uint sg = gl_SubgroupID;
     coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> accumulated =
         coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 
-    for (uint batch = 0u; batch < batchSize; ++batch) {
+    for (uint batch = sg; batch < batchSize; batch += gl_NumSubgroups) {
         coopmat<float16_t, gl_ScopeSubgroup, 16, 16,
                 gl_MatrixUseAccumulator> batchResult =
             coopmat<float16_t, gl_ScopeSubgroup, 16, 16,
@@ -51,14 +56,18 @@ void main() {
                                gl_MatrixUseAccumulator>(batchResult);
     }
 
-    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> gradient;
-    uint offset = inputStart * outputDim + outputStart;
-    coopMatLoad(gradient, gradWeightBuffer.x, offset, outputDim,
-                gl_CooperativeMatrixLayoutRowMajor);
-    accumulated += coopmat<float, gl_ScopeSubgroup, 16, 16,
-                           gl_MatrixUseAccumulator>(gradient);
-    gradient = coopmat<float16_t, gl_ScopeSubgroup, 16, 16,
-                       gl_MatrixUseAccumulator>(accumulated);
-    coopMatStore(gradient, gradWeightBuffer.x, offset, outputDim,
-                 gl_CooperativeMatrixLayoutRowMajor);
+    coopMatStore(accumulated, smem, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
+    barrier();
+
+    uint tid = gl_LocalInvocationID.x;
+    if (tid < 256u) {
+        uint r = tid >> 4u;
+        uint c = tid & 15u;
+        uint outIdx = (inputStart + r) * outputDim + (outputStart + c);
+        float total = float(gradWeightBuffer.x[outIdx]);
+        for (uint s = 0u; s < gl_NumSubgroups; ++s) {
+            total += smem[s * 256u + tid];
+        }
+        gradWeightBuffer.x[outIdx] = float16_t(total);
+    }
 }

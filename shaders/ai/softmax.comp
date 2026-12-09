@@ -19,49 +19,62 @@ PUSH(
     uint outerCount;     // number of rows = totalElements / lastDim
 )
 
-// One workgroup per row, single subgroup (size 32)
-COMPUTE(32, 1, 1)
+// 4 rows per workgroup (4 subgroups of 32) for full SM occupancy.
+COMPUTE(128, 1, 1)
 void main() {
-    uint row = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
     if (row >= outerCount) return;
 
-    uint lid = gl_LocalInvocationID.x; // 0..31
+    uint lid = gl_SubgroupInvocationID; // 0..31
     uint rowStart = row * lastDim;
+
+    if (lastDim <= 64u) {
+        bool m0 = false, m1 = false;
+        float v0 = -3.402823466e+38, v1 = -3.402823466e+38;
+        if (lid < lastDim) {
+            float raw = float(inputBuffer.x[rowStart + lid]);
+            if (raw > MASK_SENTINEL) { v0 = raw * inputScale; m0 = true; }
+        }
+        if (lid + 32u < lastDim) {
+            float raw = float(inputBuffer.x[rowStart + lid + 32u]);
+            if (raw > MASK_SENTINEL) { v1 = raw * inputScale; m1 = true; }
+        }
+        float rowMax = subgroupMax(max(v0, v1));
+        float e0 = m0 ? exp(v0 - rowMax) : 0.0;
+        float e1 = m1 ? exp(v1 - rowMax) : 0.0;
+        float invDen = 1.0 / max(subgroupAdd(e0 + e1), 1e-20);
+        if (lid < lastDim) outputBuffer.x[rowStart + lid] = float16_t(e0 * invDen);
+        if (lid + 32u < lastDim) outputBuffer.x[rowStart + lid + 32u] = float16_t(e1 * invDen);
+        return;
+    }
 
     // 1) Row-wise max for numerical stability
     float localMax = -3.402823466e+38; // -FLT_MAX
-    for (uint j = lid; j < lastDim; j += 32) {
+    for (uint j = lid; j < lastDim; j += 32u) {
         float raw = float(inputBuffer.x[rowStart + j]);
-        if (raw <= MASK_SENTINEL) {
-            continue;
-        }
-        float v = raw * inputScale;
-        localMax = max(localMax, v);
+        if (raw <= MASK_SENTINEL) continue;
+        localMax = max(localMax, raw * inputScale);
     }
     float rowMax = subgroupMax(localMax);
 
     // 2) Compute exp(x - rowMax) and accumulate the row sum in float.
     float localSum = 0.0;
-    for (uint j = lid; j < lastDim; j += 32) {
+    for (uint j = lid; j < lastDim; j += 32u) {
         float raw = float(inputBuffer.x[rowStart + j]);
-        if (raw <= MASK_SENTINEL) {
-            continue;
-        }
-        float ex = exp(raw * inputScale - rowMax);
-        localSum += ex;
+        if (raw <= MASK_SENTINEL) continue;
+        localSum += exp(raw * inputScale - rowMax);
     }
     float denom = subgroupAdd(localSum);
     float invDen = 1.0 / max(denom, 1e-20);
 
     // 3) Normalize directly from the input logits so we only quantize once.
-    for (uint j = lid; j < lastDim; j += 32) {
+    for (uint j = lid; j < lastDim; j += 32u) {
         float raw = float(inputBuffer.x[rowStart + j]);
         if (raw <= MASK_SENTINEL) {
             outputBuffer.x[rowStart + j] = float16_t(0.0);
             continue;
         }
-        float ex = exp(raw * inputScale - rowMax);
-        outputBuffer.x[rowStart + j] = float16_t(ex * invDen);
+        outputBuffer.x[rowStart + j] = float16_t(exp(raw * inputScale - rowMax) * invDen);
     }
 }
 

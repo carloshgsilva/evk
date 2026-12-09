@@ -517,9 +517,10 @@ namespace evk::ai {
     void matmul(Tensor& a, Tensor& b, Tensor& c, bool transpose_a = false,
                 bool transpose_b = false, bool acc_c = false,
                 uint8_t TILE_M = 80u, uint8_t TILE_N = 80u,
-                Tensor* residual = nullptr, Tensor* gelu_output = nullptr);
+                Tensor* residual = nullptr, Tensor* gelu_output = nullptr,
+                bool barrier = true);
     void matmul_weight_backward(Tensor& input, Tensor& grad_output,
-                                Tensor& grad_weight);
+                                Tensor& grad_weight, bool barrier = true);
 
     // Bound the shared FP16 score/query tiles to 32 KiB per workgroup.
     constexpr bool supports_fused_causal_attention(uint32_t n, uint32_t d) {
@@ -609,15 +610,15 @@ namespace evk::ai {
               bool stochastic_rounding = false);
 
     // Elementwise add: C = A + B
-    void add(Tensor& a, Tensor& b, Tensor& c);
+    void add(Tensor& a, Tensor& b, Tensor& c, bool barrier = true);
 
     // Softmax along the last dimension, with an optional input scale applied in float before exponentiation.
     // out has the same shape as in
-    void softmax(Tensor& in, Tensor& out, float input_scale = 1.0f);
+    void softmax(Tensor& in, Tensor& out, float input_scale = 1.0f, bool barrier = true);
 
     // Softmax backward with optional scale factor
     // grad_in = probs * (grad_out - dot(grad_out, probs)) * scale
-    void softmax_backward(Tensor& probs, Tensor& grad_out, Tensor& grad_in, float scale_factor = 1.0f);
+    void softmax_backward(Tensor& probs, Tensor& grad_out, Tensor& grad_in, float scale_factor = 1.0f, bool barrier = true);
 
     // ReLU activation (GPU implementation)
     // out = max(0, in)
@@ -859,7 +860,7 @@ struct Graph {
                 uint32_t N = b.shape[1];
                 if ((a.shape[1] % 16u) == 0u && (K % 16u) == 0u &&
                     (N % 16u) == 0u) {
-                    evk::ai::matmul_weight_backward(a, c.grad(), b.grad());
+                    evk::ai::matmul_weight_backward(a, c.grad(), b.grad(), false);
                 } else {
                     Tensor& temp_grad = get_scratch(Shape({B, K, N}));
                     evk::ai::matmul(a, c.grad(), temp_grad,
@@ -905,7 +906,7 @@ struct Graph {
             evk::ai::add(residual.grad(), out.grad(), residual.grad());
             evk::ai::matmul(out.grad(), b, a.grad(), false, true, true,
                             tile_m, tile_n);
-            evk::ai::matmul_weight_backward(a, out.grad(), b.grad());
+            evk::ai::matmul_weight_backward(a, out.grad(), b.grad(), false);
         };
         return out;
     }
@@ -932,7 +933,7 @@ struct Graph {
             evk::ai::matmul(preactivation.grad(), b, a.grad(), false, true, true,
                             tile_m, tile_n);
             evk::ai::matmul_weight_backward(
-                a, preactivation.grad(), b.grad());
+                a, preactivation.grad(), b.grad(), false);
         };
         out.backward_fn = [&preactivation, &out]() {
             evk::ai::gelu_backward(out.grad(), preactivation,
@@ -1087,7 +1088,7 @@ struct Graph {
             Tensor& grad_hidden = get_scratch(hidden_shape);
             evk::ai::add(residual.grad(), out.grad(), residual.grad());
             evk::ai::matmul(out.grad(), weight, grad_hidden, false, true, false, 16, 16);
-            evk::ai::matmul_weight_backward(hidden, out.grad(), weight.grad());
+            evk::ai::matmul_weight_backward(hidden, out.grad(), weight.grad(), false);
             evk::ai::swiglu_backward(packed, grad_hidden, packed.grad());
         };
         return out;
@@ -1119,15 +1120,16 @@ struct Graph {
         out.backward_fn = [this, &input, &projected_input, &weight_in, &weight_out, &residual, &packed, &hidden, &out, tile_n, rms_epsilon]() {
             Tensor& grad_hidden = get_scratch(hidden.shape);
             Tensor& grad_packed = get_scratch(packed.shape, 1);
-            evk::ai::zero(grad_packed);
-            evk::ai::add(residual.grad(), out.grad(), residual.grad());
-            evk::ai::matmul(out.grad(), weight_out, grad_hidden, false, true, false, 16, 16);
-            evk::ai::matmul_weight_backward(hidden, out.grad(), weight_out.grad());
+            evk::ai::zero(grad_packed, false);
+            evk::ai::add(residual.grad(), out.grad(), residual.grad(), false);
+            evk::ai::matmul(out.grad(), weight_out, grad_hidden, false, true, false, 16, 16, nullptr, nullptr, false);
+            evk::ai::matmul_weight_backward(hidden, out.grad(), weight_out.grad(), false);
+            evk::ai::GetCmd().computeBarrier();
             evk::ai::swiglu_backward(packed, grad_hidden, grad_packed);
             // dHidden is dead, so its slot can now hold the normalization gradient.
             Tensor& grad_input = rms_epsilon > 0.0f ? get_scratch(input.shape) : input.grad();
             evk::ai::matmul(grad_packed, weight_in, grad_input, false, true, rms_epsilon <= 0.0f, 16, tile_n);
-            evk::ai::matmul_weight_backward(projected_input, grad_packed, weight_in.grad());
+            evk::ai::matmul_weight_backward(projected_input, grad_packed, weight_in.grad(), rms_epsilon <= 0.0f);
             if (rms_epsilon > 0.0f) evk::ai::rms_norm_backward(input, grad_input, input.grad(), rms_epsilon);
         };
         return out;
@@ -1505,7 +1507,7 @@ struct Graph {
             evk::ai::rope_backward(out.grad(), grad, shape[0], shape[1], shape[2], base);
             Tensor& grad_input = rms_epsilon > 0.0f ? get_scratch(input.shape, 1) : input.grad();
             evk::ai::matmul(grad, weight, grad_input, false, true, rms_epsilon <= 0.0f, 16, tile_n);
-            evk::ai::matmul_weight_backward(projected_input, grad, weight.grad());
+            evk::ai::matmul_weight_backward(projected_input, grad, weight.grad(), rms_epsilon <= 0.0f);
             if (rms_epsilon > 0.0f) evk::ai::rms_norm_backward(input, grad_input, input.grad(), rms_epsilon);
         };
         return out;
@@ -1556,6 +1558,7 @@ struct Graph {
                     }
                 }
             }
+            evk::ai::GetCmd().computeBarrier();
         }
 
         if (submit) {
@@ -1565,6 +1568,7 @@ struct Graph {
 
     // apply the gradient update using SGD
     void step(float lr = 0.001f) {
+        evk::ai::GetCmd().computeBarrier();
         for(auto& param : params) {
             assert(param->grad_tensor);
             evk::ai::sgd(*param, param->grad(), lr);
@@ -1575,6 +1579,7 @@ struct Graph {
     // Epsilon defaults to 1e-6; see evk::ai::adam
     void step_adam(float lr = 0.001f, float beta1 = 0.9f, float beta2 = 0.999f, float epsilon = 1e-6f,
                    bool stochastic_rounding = false) {
+        evk::ai::GetCmd().computeBarrier();
         for(auto& param : params) {
             evk::ai::adam(*param, param->grad(), adam_states[param], lr, beta1, beta2, epsilon,
                           stochastic_rounding);

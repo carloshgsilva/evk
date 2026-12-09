@@ -17,21 +17,38 @@ PUSH(
 )
 
 // RMS Normalization: out = input / sqrt(mean(input^2) + eps)
-// One workgroup per row, single subgroup (size 32)
-COMPUTE(32, 1, 1)
+// 4 rows per workgroup (4 subgroups of 32) for full SM occupancy.
+COMPUTE(128, 1, 1)
 void main() {
-    uint row = gl_WorkGroupID.x;
+    uint row = gl_WorkGroupID.x * 4u + gl_SubgroupID;
     if (row >= outerCount) return;
 
-    uint lid = gl_LocalInvocationID.x; // 0..31
+    uint lid = gl_SubgroupInvocationID; // 0..31
     uint rowStart = row * D;
+
+    if (D <= 128u) {
+        float v[4];
+        float localSumSq = 0.0;
+        for (uint k = 0u; k < 4u; ++k) {
+            uint j = lid + k * 32u;
+            if (j < D) {
+                float val = clamp(float(inputBuffer.x[rowStart + j]), -65504.0, 65504.0);
+                v[k] = val;
+                localSumSq += val * val;
+            }
+        }
+        float invRms = inversesqrt(subgroupAdd(localSumSq) / float(D) + eps);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint j = lid + k * 32u;
+            if (j < D) outputBuffer.x[rowStart + j] = float16_t(v[k] * invRms);
+        }
+        return;
+    }
 
     // 1) Compute sum of squares
     float localSumSq = 0.0;
-    for (uint j = lid; j < D; j += 32) {
-        float v = float(inputBuffer.x[rowStart + j]);
-        // Clamp extreme values for fp16 stability
-        v = clamp(v, -65504.0, 65504.0);
+    for (uint j = lid; j < D; j += 32u) {
+        float v = clamp(float(inputBuffer.x[rowStart + j]), -65504.0, 65504.0);
         localSumSq += v * v;
     }
     float sumSq = subgroupAdd(localSumSq);
@@ -41,9 +58,8 @@ void main() {
     float invRms = inversesqrt(meanSq + eps);
 
     // 3) Normalize: out = input * invRms
-    for (uint j = lid; j < D; j += 32) {
-        float v = float(inputBuffer.x[rowStart + j]);
-        v = clamp(v, -65504.0, 65504.0);
+    for (uint j = lid; j < D; j += 32u) {
+        float v = clamp(float(inputBuffer.x[rowStart + j]), -65504.0, 65504.0);
         outputBuffer.x[rowStart + j] = float16_t(v * invRms);
     }
 }
