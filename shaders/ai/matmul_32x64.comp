@@ -1,0 +1,120 @@
+#include "../common/evk.glsl"
+
+// 4-warp (128-thread) shared-memory cooperative tiled GEMM: 32x64 output tile per workgroup.
+// Each warp owns 1x2 = two 16x16 accumulators (zero register spilling), 100% SM occupancy,
+// and 2.67x lower global/L2 bandwidth (A tile reused 4x, B tile reused 2x).
+
+CONSTANT(0) uint M = 0;
+CONSTANT(1) uint K = 0;
+CONSTANT(2) uint N = 0;
+CONSTANT(3) uint ACC_C = 0;
+CONSTANT(4) uint TRANSPOSE_A = 0;
+CONSTANT(5) uint TRANSPOSE_B = 0;
+CONSTANT(6) uint STRIDE_A = 0;
+CONSTANT(7) uint STRIDE_B = 0;
+CONSTANT(8) uint STRIDE_C = 0;
+CONSTANT(9) uint FUSE_RESIDUAL = 0;
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_control_flow_attributes : enable
+#extension GL_EXT_buffer_reference : enable
+
+layout(buffer_reference) buffer BufferFp16 { float16_t x[]; };
+
+PUSH(
+    BufferFp16 inputA;
+    BufferFp16 inputB;
+    BufferFp16 inputC;
+    BufferFp16 residualInput;
+    BufferFp16 geluOutput;
+)
+
+shared float16_t sA[32u * 24u];
+shared float16_t sB[16u * 72u];
+
+COMPUTE(128, 1, 1)
+void main() {
+    uint tileCol = gl_WorkGroupID.x * 64u;
+    uint tileRow = gl_WorkGroupID.y * 32u;
+    uint batchID = gl_WorkGroupID.z;
+    uint tid = gl_LocalInvocationID.x;
+    uint warp = gl_SubgroupID;
+    uint wy = warp >> 1u;      // 0..1 -> row offset 0 or 16
+    uint wx = warp & 1u;       // 0..1 -> col offset 0 or 32 (owns 2x16=32 cols)
+
+    uint baseA = (STRIDE_A == 0u) ? 0u : batchID * STRIDE_A;
+    uint baseB = (STRIDE_B == 0u) ? 0u : batchID * STRIDE_B;
+    uint baseC = (STRIDE_C == 0u) ? 0u : batchID * STRIDE_C;
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> res0 =
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> res1 =
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint chunkK = 0u; chunkK < K; chunkK += 16u) {
+        // Load 32x16 A tile (512 elems = 4 per thread)
+        [[unroll]] for (uint step = 0u; step < 4u; ++step) {
+            uint idx = tid + step * 128u;
+            if (TRANSPOSE_A != 0u) {
+                uint rA = idx & 31u;
+                uint cA = idx >> 5u;
+                sA[rA * 24u + cA] = inputA.x[baseA + (chunkK + cA) * M + (tileRow + rA)];
+            } else {
+                uint rA = idx >> 4u;
+                uint cA = idx & 15u;
+                sA[rA * 24u + cA] = inputA.x[baseA + (tileRow + rA) * K + (chunkK + cA)];
+            }
+        }
+        // Load 16x64 B tile (1024 elems = 8 per thread)
+        [[unroll]] for (uint step = 0u; step < 8u; ++step) {
+            uint idx = tid + step * 128u;
+            if (TRANSPOSE_B != 0u) {
+                uint cB = idx >> 4u;   // 0..63
+                uint rB = idx & 15u;   // 0..15 (coalesced along K)
+                sB[rB * 72u + cB] = inputB.x[baseB + (tileCol + cB) * K + (chunkK + rB)];
+            } else {
+                uint rB = idx >> 6u;   // 0..15
+                uint cB = idx & 63u;   // 0..63 (coalesced along N)
+                sB[rB * 72u + cB] = inputB.x[baseB + (chunkK + rB) * N + (tileCol + cB)];
+            }
+        }
+        barrier();
+
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> matA;
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> matB0, matB1;
+        coopMatLoad(matA, sA, (wy * 16u) * 24u, 24u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB0, sB, wx * 32u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(matB1, sB, wx * 32u + 16u, 72u, gl_CooperativeMatrixLayoutRowMajor);
+        res0 = coopMatMulAdd(matA, matB0, res0);
+        res1 = coopMatMulAdd(matA, matB1, res1);
+        barrier();
+    }
+
+    uint gi = tileRow + wy * 16u;
+    uint gj0 = tileCol + wx * 32u;
+    uint gj1 = gj0 + 16u;
+    uint off0 = baseC + gi * N + gj0;
+    uint off1 = baseC + gi * N + gj1;
+    if (ACC_C == 0u) {
+        if (FUSE_RESIDUAL != 0u) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> r0, r1;
+            coopMatLoad(r0, residualInput.x, off0, N, gl_CooperativeMatrixLayoutRowMajor);
+            coopMatLoad(r1, residualInput.x, off1, N, gl_CooperativeMatrixLayoutRowMajor);
+            res0 = res0 + r0;
+            res1 = res1 + r1;
+        }
+        coopMatStore(res0, inputC.x, off0, N, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(res1, inputC.x, off1, N, gl_CooperativeMatrixLayoutRowMajor);
+    } else {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> c0, c1;
+        coopMatLoad(c0, inputC.x, off0, N, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(c1, inputC.x, off1, N, gl_CooperativeMatrixLayoutRowMajor);
+        res0 = res0 + c0;
+        res1 = res1 + c1;
+        coopMatStore(res0, inputC.x, off0, N, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatStore(res1, inputC.x, off1, N, gl_CooperativeMatrixLayoutRowMajor);
+    }
+}

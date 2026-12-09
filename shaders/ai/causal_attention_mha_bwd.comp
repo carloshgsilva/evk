@@ -1,0 +1,74 @@
+#include "../common/evk.glsl"
+
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : enable
+#extension GL_EXT_shader_16bit_storage : enable
+#extension GL_EXT_buffer_reference : enable
+#extension GL_KHR_cooperative_matrix : enable
+#extension GL_KHR_memory_scope_semantics : enable
+#extension GL_EXT_control_flow_attributes : enable
+
+CONSTANT(0) uint N = 32u;
+CONSTANT(1) uint DH = 32u;
+CONSTANT(2) uint H = 4u;
+CONSTANT(3) uint tileWidth = 32u;
+
+layout(buffer_reference) buffer BufferFp16 { float16_t x[]; };
+PUSH(
+    BufferFp16 qkv;
+    BufferFp16 probabilities;
+    BufferFp16 gradOutput;
+    BufferFp16 gradScores;
+    BufferFp16 gradQkv;
+    uint totalZ;
+)
+
+COMPUTE(128, 1, 1)
+void main() {
+    uint z = gl_WorkGroupID.z * 4u + gl_SubgroupID;
+    if (z >= totalZ) return;
+    uint row = gl_WorkGroupID.y * 16u;
+    uint feature = gl_WorkGroupID.x * tileWidth;
+    uint mode = z % 3u;
+    uint bh = z / 3u;
+    uint batch = bh / H;
+    uint head = bh % H;
+    uint D = H * DH;
+    uint qkvStride = 3u * D;
+    uint qBase = batch * N * qkvStride + head * DH;
+    uint kBase = qBase + D;
+    uint vBase = qBase + 2u * D;
+    uint oBase = batch * N * D + head * DH;
+    uint scoreBase = bh * N * N;
+
+    BufferFp16 lhs = mode == 2u ? probabilities : gradScores;
+    BufferFp16 rhs = mode == 2u ? gradOutput : qkv;
+    uint rhsBase = mode == 0u ? kBase : (mode == 1u ? qBase : oBase);
+    uint rhsStride = mode == 2u ? D : qkvStride;
+    uint dstBase = mode == 0u ? qBase : (mode == 1u ? kBase : vBase);
+
+    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> result[tileWidth / 16u];
+    [[unroll]] for (uint f = 0u; f < tileWidth / 16u; ++f)
+        result[f] = coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
+
+    uint begin = mode == 0u ? 0u : row;
+    uint end = mode == 0u ? row + 16u : N;
+    for (uint col = begin; col < end; col += 16u) {
+        coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> weights;
+        if (mode == 0u)
+            coopMatLoad(weights, lhs.x, scoreBase + row * N + col, N,
+                        gl_CooperativeMatrixLayoutRowMajor);
+        else
+            coopMatLoad(weights, lhs.x, scoreBase + col * N + row, N,
+                        gl_CooperativeMatrixLayoutColumnMajor);
+        [[unroll]] for (uint f = 0u; f < tileWidth / 16u; ++f) {
+            coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseB> values;
+            coopMatLoad(values, rhs.x, rhsBase + col * rhsStride + feature + f * 16u, rhsStride,
+                        gl_CooperativeMatrixLayoutRowMajor);
+            result[f] = coopMatMulAdd(weights, values, result[f]);
+        }
+    }
+    [[unroll]] for (uint f = 0u; f < tileWidth / 16u; ++f) {
+        coopMatStore(result[f], gradQkv.x, dstBase + row * qkvStride + feature + f * 16u, qkvStride,
+                     gl_CooperativeMatrixLayoutRowMajor);
+    }
+}
