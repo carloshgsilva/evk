@@ -341,7 +341,7 @@ namespace evk::ai {
 
     void matmul(Tensor& a, Tensor& b, Tensor& c, bool transpose_a, bool transpose_b,
                 bool acc_c, uint8_t TILE_M, uint8_t TILE_N, Tensor* residual,
-                Tensor* gelu_output) {
+                Tensor* gelu_output, bool barrier) {
         const uint32_t TILE_K = 16u;
 
         // Basic rank and batch compatibility
@@ -420,11 +420,11 @@ namespace evk::ai {
             .stride_c = strideC,
         }));
         cmd.dispatch(tilesCols, tilesRows, batch);
-        cmd.computeBarrier();
+        if (barrier) cmd.computeBarrier();
     }
 
     void matmul_weight_backward(Tensor& input, Tensor& grad_output,
-                                Tensor& grad_weight) {
+                                Tensor& grad_weight, bool barrier) {
         assert(input.shape.rank() == 3u && grad_output.shape.rank() == 3u);
         uint32_t batch_size = input.shape[0];
         uint32_t row_count = input.shape[1];
@@ -443,7 +443,7 @@ namespace evk::ai {
             input_dim, output_dim,
         });
         cmd.dispatch(output_dim / 16u, input_dim / 16u, 1u);
-        cmd.computeBarrier();
+        if (barrier) cmd.computeBarrier();
     }
 
     void causal_attention(Tensor& q, Tensor& k, Tensor& v, Tensor& probabilities,
@@ -907,7 +907,7 @@ namespace evk::ai {
         cmd.dispatch(groupsX, 1, 1);
     }
 
-    void add(Tensor& a, Tensor& b, Tensor& c) {
+    void add(Tensor& a, Tensor& b, Tensor& c, bool barrier) {
         assert(a.shape.rank() == b.shape.rank());
         assert(a.shape.rank() == c.shape.rank());
         for (uint32_t i = 0; i < a.shape.rank(); ++i) {
@@ -929,10 +929,10 @@ namespace evk::ai {
         const uint32_t WORKGROUP_SIZE = 256u;
         uint32_t groupsX = (totalElements + WORKGROUP_SIZE - 1u) / WORKGROUP_SIZE;
         cmd.dispatch(groupsX, 1, 1);
-        cmd.computeBarrier();
+        if (barrier) cmd.computeBarrier();
     }
 
-    void softmax(Tensor& in, Tensor& out, float input_scale) {
+    void softmax(Tensor& in, Tensor& out, float input_scale, bool barrier) {
         assert(in.shape.rank() == out.shape.rank());
         for (uint32_t i = 0; i < in.shape.rank(); ++i) {
             assert(in.shape[i] == out.shape[i]);
@@ -950,11 +950,11 @@ namespace evk::ai {
             lastDim,
             outerCount,
         });
-        cmd.dispatch(outerCount, 1, 1);
-        cmd.barrier();
+        cmd.dispatch((outerCount + 3u) / 4u, 1, 1);
+        if (barrier) cmd.computeBarrier();
     }
 
-    void softmax_backward(Tensor& probs, Tensor& grad_out, Tensor& grad_in, float scale_factor) {
+    void softmax_backward(Tensor& probs, Tensor& grad_out, Tensor& grad_in, float scale_factor, bool barrier) {
         assert(probs.shape.rank() == grad_out.shape.rank());
         assert(grad_in.shape.rank() == grad_out.shape.rank());
 
@@ -971,8 +971,8 @@ namespace evk::ai {
             lastDim,
             outerCount,
         });
-        cmd.dispatch(outerCount, 1, 1);
-        cmd.barrier();
+        cmd.dispatch((outerCount + 3u) / 4u, 1, 1);
+        if (barrier) cmd.computeBarrier();
     }
 
     void relu(Tensor& in, Tensor& out) {
@@ -1764,8 +1764,8 @@ namespace evk::ai {
             outerCount,
         });
 
-        // One workgroup per row
-        cmd.dispatch(outerCount, 1, 1);
+        // 4 rows per workgroup
+        cmd.dispatch((outerCount + 3u) / 4u, 1, 1);
         cmd.computeBarrier();
     }
 
@@ -1790,8 +1790,8 @@ namespace evk::ai {
             outerCount,
         });
 
-        // One workgroup per row
-        cmd.dispatch(outerCount, 1, 1);
+        // 4 rows per workgroup
+        cmd.dispatch((outerCount + 3u) / 4u, 1, 1);
         cmd.computeBarrier();
     }
 }
